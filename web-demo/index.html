@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>What is in this photo?</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; max-width: 680px; margin: 0 auto; padding: 16px; }
+  canvas { max-width: 100%; border-radius: 8px; }
+  li { margin: 4px 0; }
+</style>
+</head>
+<body>
+<h1>What is in this photo?</h1>
+<p>Choose a photo or take one. It is analysed on your device and not uploaded. The first load needs internet, to fetch the ready-trained models.</p>
+<input type="file" id="file" accept="image/*" disabled>
+<p id="status" role="status">Loading models…</p>
+<canvas id="view" width="0" height="0"></canvas>
+<h2>Objects found (boxes)</h2>
+<ul id="found"></ul>
+<h2>Best names for the whole photo</h2>
+<ul id="names"></ul>
+
+<h2>Match against any words</h2>
+<p>Type names of things, separated by commas, then press the button after choosing a photo. It uses a free model called CLIP: a download of about 150 MB the first time.</p>
+<input type="text" id="words" size="50" aria-label="Names to look for" value="tyre, chair, phone, book, bottle, shoe, bag, plant, fan, bicycle">
+<button id="match" disabled>Match words</button>
+<ul id="matches"></ul>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js"></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let models, photo, clip;
+
+function list(el, lines, empty) {
+  el.replaceChildren(...(lines.length ? lines : [empty]).map(t => Object.assign(document.createElement("li"), { textContent: t })));
+}
+
+async function analyse(source) {
+  photo = source; $("match").disabled = false; $("matches").replaceChildren();
+  $("status").textContent = "Looking…";
+  const [detector, classifier] = await models;
+  const view = $("view"), ctx = view.getContext("2d");
+  const s = Math.min(1, 640 / Math.max(source.width, source.height));
+  view.width = Math.round(source.width * s); view.height = Math.round(source.height * s);
+  ctx.drawImage(source, 0, 0, view.width, view.height);
+  const boxes = await detector.detect(view, 20, 0.5);
+  const names = await classifier.classify(view, 3);
+  ctx.lineWidth = 3; ctx.strokeStyle = "#0f0"; ctx.font = "16px system-ui";
+  for (const b of boxes) {
+    const [x, y, w, h] = b.bbox;
+    ctx.strokeRect(x, y, w, h);
+    ctx.fillStyle = "#000"; ctx.fillRect(x, y, ctx.measureText(b.class).width + 8, 20);
+    ctx.fillStyle = "#0f0"; ctx.fillText(b.class, x + 4, y + 15);
+  }
+  const percent = p => Math.round(p * 100) + "%";
+  list($("found"), boxes.map(b => `${b.class} (${percent(b.score)})`), "No boxed objects found.");
+  list($("names"), names.filter(n => n.probability >= 0.2).map(n => `${n.className} (${percent(n.probability)})`), "I don't know.");
+  $("status").textContent = "Done. These are guesses and can be wrong.";
+}
+
+$("file").onchange = async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  try { await analyse(await createImageBitmap(f)); }
+  catch (err) { $("status").textContent = "Could not read that photo. Try a JPG or PNG. (" + err.message + ")"; }
+};
+
+$("match").onclick = async () => {
+  const words = $("words").value.split(",").map(w => w.trim()).filter(Boolean);
+  if (words.length < 2) { list($("matches"), [], "Type at least two names."); return; }
+  $("match").disabled = true;
+  list($("matches"), [], "Loading and matching… the first time takes a while.");
+  try {
+    clip ??= import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.5")
+      .then(t => t.pipeline("zero-shot-image-classification", "Xenova/clip-vit-base-patch32", { dtype: "q8" }));
+    const copy = document.createElement("canvas");   // the photo without the boxes drawn on it
+    copy.width = photo.width; copy.height = photo.height;
+    copy.getContext("2d").drawImage(photo, 0, 0);
+    const out = await (await clip)(copy.toDataURL("image/jpeg"), words);
+    list($("matches"), out.slice(0, 5).map(m => `${m.label} (${Math.round(m.score * 100)}%)`), "Nothing to show.");
+  } catch (err) {
+    clip = undefined;
+    list($("matches"), [], "Could not run: " + err.message);
+  }
+  $("match").disabled = false;
+};
+
+models = Promise.all([cocoSsd.load(), mobilenet.load({ version: 2, alpha: 1.0 })]);
+models.then(() => { $("file").disabled = false; $("status").textContent = "Ready."; },
+            err => { $("status").textContent = "Models did not load: " + err.message; });
+</script>
+</body>
+</html>

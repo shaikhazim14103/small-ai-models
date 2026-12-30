@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Draw a digit</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; max-width: 640px; margin: 0 auto; padding: 16px; }
+  #pad { width: 280px; height: 280px; background: #000; border-radius: 8px; touch-action: none; cursor: crosshair; display: block; }
+  .row { display: flex; gap: 24px; flex-wrap: wrap; align-items: flex-start; }
+  #answer { font-size: 64px; font-weight: 700; margin: 0; min-height: 80px; }
+  #answer.unsure { font-size: 28px; }
+  .bar { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+  .bar div { height: 10px; background: #4a86e8; border-radius: 4px; }
+  button { margin-top: 8px; padding: 8px 20px; font-size: 16px; }
+  #gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 12px; }
+  figure { margin: 0; text-align: center; font-size: 13px; }
+  figure canvas { width: 84px; height: 84px; image-rendering: pixelated; border-radius: 6px; }
+</style>
+</head>
+<body>
+<h1>Draw a digit</h1>
+<p>Draw one digit, 0 to 9. The model runs in this page; nothing you draw is sent anywhere.</p>
+<div class="row">
+  <div>
+    <canvas id="pad" width="280" height="280"></canvas>
+    <button id="clear">Clear</button>
+  </div>
+  <div>
+    <p id="answer" aria-live="polite"></p>
+    <p id="sure"></p>
+    <div id="bars"></div>
+  </div>
+</div>
+
+<h2>Mistake gallery</h2>
+<p id="summary"></p>
+<div id="gallery"></div>
+
+<script src="data.js"></script>
+<script>
+"use strict";
+const SURE = 0.80;
+const D = window.DIGIT_DATA;
+const $ = id => document.getElementById(id);
+
+const bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const W = {};
+if (D) for (const [k, v] of Object.entries(D.weights)) W[k] = new Float32Array(bytes(v.data).buffer);
+
+// --- the network, same layers as in the training script ---
+function conv(x, c, n, o, w) {           // 3x3, padding 1, no bias
+  const out = new Float32Array(o * n * n);
+  for (let j = 0; j < o; j++)
+    for (let i = 0; i < c; i++)
+      for (let ky = 0; ky < 3; ky++)
+        for (let kx = 0; kx < 3; kx++) {
+          const k = w[((j * c + i) * 3 + ky) * 3 + kx];
+          for (let r = Math.max(0, 1 - ky); r < Math.min(n, n + 1 - ky); r++)
+            for (let q = Math.max(0, 1 - kx); q < Math.min(n, n + 1 - kx); q++)
+              out[(j * n + r) * n + q] += k * x[(i * n + r + ky - 1) * n + q + kx - 1];
+        }
+  return out;
+}
+function normRelu(x, o, n, name) {
+  const g = W[name + ".weight"], b = W[name + ".bias"], m = W[name + ".running_mean"], v = W[name + ".running_var"];
+  for (let j = 0; j < o; j++) {
+    const s = g[j] / Math.sqrt(v[j] + 1e-5);
+    for (let i = j * n * n; i < (j + 1) * n * n; i++) x[i] = Math.max(0, (x[i] - m[j]) * s + b[j]);
+  }
+  return x;
+}
+function pool(x, c, n) {
+  const h = Math.floor(n / 2), out = new Float32Array(c * h * h);
+  for (let i = 0; i < c; i++)
+    for (let r = 0; r < h; r++)
+      for (let q = 0; q < h; q++) {
+        const a = (i * n + 2 * r) * n + 2 * q;
+        out[(i * h + r) * h + q] = Math.max(x[a], x[a + 1], x[a + n], x[a + n + 1]);
+      }
+  return out;
+}
+function run(pixels) {                    // 784 values from 0 to 1
+  let x = pixels, c = 1, n = 28;
+  [32, 64, 96].forEach((o, b) => {
+    x = normRelu(conv(x, c, n, o, W[b + ".0.weight"]), o, n, b + ".1");
+    x = normRelu(conv(x, o, n, o, W[b + ".3.weight"]), o, n, b + ".4");
+    x = pool(x, o, n); c = o; n = Math.floor(n / 2);
+  });
+  const w = W["5.weight"], bias = W["5.bias"];   // layer names follow the Python model
+  const z = Array.from({ length: 10 }, (_, k) => x.reduce((s, v, i) => s + v * w[k * x.length + i], bias[k]));
+  const top = Math.max(...z), e = z.map(v => Math.exp(v - top)), sum = e.reduce((a, b) => a + b);
+  return e.map(v => v / sum);
+}
+
+// --- drawing pad ---
+const pad = $("pad"), ctx = pad.getContext("2d", { willReadFrequently: true });
+ctx.strokeStyle = ctx.fillStyle = "#fff";
+ctx.lineWidth = 20; ctx.lineCap = ctx.lineJoin = "round";
+let last = null;
+const at = e => { const r = pad.getBoundingClientRect(); return [(e.clientX - r.left) * 280 / r.width, (e.clientY - r.top) * 280 / r.height]; };
+function line(a, b) { ctx.beginPath(); ctx.moveTo(...a); ctx.lineTo(...b); ctx.stroke(); }
+pad.onpointerdown = e => { pad.setPointerCapture(e.pointerId); last = at(e); line(last, last); };
+pad.onpointermove = e => { if (!last) return; const p = at(e); line(last, p); last = p; };
+pad.onpointerup = pad.onpointercancel = () => { if (!last) return; last = null; read(); };
+$("clear").onclick = () => { ctx.clearRect(0, 0, 280, 280); $("answer").textContent = $("sure").textContent = ""; $("bars").replaceChildren(); };
+
+// Shape the drawing like the training pictures: fit into 20x20, centred by weight in 28x28.
+function prepare() {
+  const a = ctx.getImageData(0, 0, 280, 280).data;
+  let x0 = 280, y0 = 280, x1 = -1, y1 = -1;
+  for (let y = 0; y < 280; y++)
+    for (let x = 0; x < 280; x++)
+      if (a[(y * 280 + x) * 4 + 3] > 40) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  if (x1 < 0) return null;
+  const w = x1 - x0 + 1, h = y1 - y0 + 1, s = 20 / Math.max(w, h);
+  const small = document.createElement("canvas"); small.width = small.height = 28;
+  const c = small.getContext("2d", { willReadFrequently: true });
+  c.drawImage(pad, x0, y0, w, h, (28 - w * s) / 2, (28 - h * s) / 2, w * s, h * s);
+  const first = c.getImageData(0, 0, 28, 28).data;
+  let m = 0, mx = 0, my = 0;
+  for (let i = 0; i < 784; i++) { const v = first[i * 4 + 3]; m += v; mx += v * (i % 28); my += v * Math.floor(i / 28); }
+  const dx = Math.round(13.5 - mx / m), dy = Math.round(13.5 - my / m);
+  c.clearRect(0, 0, 28, 28);
+  c.drawImage(pad, x0, y0, w, h, (28 - w * s) / 2 + dx, (28 - h * s) / 2 + dy, w * s, h * s);
+  const out = c.getImageData(0, 0, 28, 28).data;
+  return Float32Array.from({ length: 784 }, (_, i) => out[i * 4 + 3] / 255);
+}
+function read() {
+  const px = D && prepare();
+  if (!px) return;
+  const p = run(px), top = Math.max(...p), guess = p.indexOf(top);
+  $("answer").textContent = top >= SURE ? guess : "I don't know";
+  $("answer").className = top >= SURE ? "" : "unsure";
+  $("sure").textContent = (top >= SURE ? "Sure: " : "Best guess " + guess + ", only ") + Math.round(top * 100) + "%";
+  $("bars").replaceChildren(...p.map((v, d) => {
+    const row = document.createElement("div"); row.className = "bar";
+    const bar = document.createElement("div"); bar.style.width = v * 150 + "px";
+    row.append(String(d), bar, Math.round(v * 100) + "%");
+    return row;
+  }));
+}
+
+// --- mistake gallery ---
+function picture(m) {
+  const fig = document.createElement("figure"), c = document.createElement("canvas");
+  c.width = c.height = 28;
+  const img = c.getContext("2d").createImageData(28, 28);
+  bytes(m.px).forEach((v, i) => img.data.set([v, v, v, 255], i * 4));
+  c.getContext("2d").putImageData(img, 0, 0);
+  const cap = document.createElement("figcaption");
+  cap.textContent = `Really ${m.true}, said ${m.guess} (${Math.round(Math.max(...m.probs) * 100)}%)`;
+  fig.append(c, cap);
+  return fig;
+}
+if (D) {
+  $("summary").textContent = `This model got ${D.mistakes.length} of ${D.total.toLocaleString()} unseen pictures wrong ` +
+    `(${(D.accuracy * 100).toFixed(2)}% correct). Most confident mistakes come first.`;
+  $("gallery").replaceChildren(...D.mistakes.map(picture));
+  // self-check: this page must give the same answers as the Python model
+  window.selfCheck = () => Math.max(...D.checks.flatMap(m => {
+    const p = run(Float32Array.from(bytes(m.px), v => v / 255));
+    return p.map((v, i) => Math.abs(v - m.probs[i]));
+  }));
+} else {
+  $("summary").textContent = "data.js is missing. Put it in the same folder as this page.";
+}
+</script>
+</body>
+</html>

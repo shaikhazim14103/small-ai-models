@@ -1,0 +1,9 @@
+__pycache__/
+models/
+*.pt
+*.safetensors
+*.csv
+!language-model/questions.csv
+data.js
+*.json
+train_qa2.py
